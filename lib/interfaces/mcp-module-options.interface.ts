@@ -1,5 +1,5 @@
 import type { ControllerOptions, ModuleMetadata, Type } from '@nestjs/common';
-import type { Icon } from '@modelcontextprotocol/server';
+import type { Icon, ServerExtension } from '@modelcontextprotocol/server';
 import type { McpPrimitives, McpServing } from './mcp-serving.interface.js';
 import type { McpTokenVerifier } from './mcp-token-verifier.interface.js';
 
@@ -118,6 +118,28 @@ export interface McpModuleOptions {
     primitives: McpPrimitives,
     serving: McpServing,
   ) => Partial<McpPrimitives> | Promise<Partial<McpPrimitives>>;
+  /**
+   * MCP extensions (protocol features outside the core specification, such as `io.modelcontextprotocol/tasks` or
+   * `io.modelcontextprotocol/skills`), passed as they are to the SDK's `McpServer` as its `extensions` option: the SDK
+   * checks their ids and method names and advertises each under `capabilities.extensions`. A function picks them for
+   * each server instance from what it is built for, as `filter` picks its primitives; it runs where `filter` runs and
+   * under the same rules: when it throws or returns something other than an array, the request (or connection) fails;
+   * when it returns `undefined`, the server has no extensions.
+   *
+   * - Experimental: the SDK marks `extensions` as experimental, so how an extension is wired to a server may change in
+   *   a minor release of `@modelcontextprotocol/server`.
+   * - Each extension's `setup` runs once per server instance: per HTTP request, and over stdio per connection (plus
+   *   the discarded instance of a `server/discover` probe). Keep state that must outlive one instance, such as a task
+   *   store, outside `setup`, e.g. in a provider.
+   * - The handlers and middleware an extension adds, and the tools, resources and prompts it registers on `ctx.mcp`,
+   *   run outside Nest's guards, interceptors, pipes and exception filters, and `filter` does not see them.
+   * - When a `setup` throws or rejects, or two extensions share an id, the request (or connection) fails.
+   */
+  extensions?:
+    | readonly ServerExtension[]
+    | ((
+        serving: McpServing,
+      ) => readonly ServerExtension[] | undefined | Promise<readonly ServerExtension[] | undefined>);
   http?: McpHttpOptions;
   /** OAuth for the HTTP endpoint. Without it, the endpoint accepts every request its route lets through. */
   auth?: McpAuthOptions;

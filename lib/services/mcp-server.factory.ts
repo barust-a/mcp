@@ -11,6 +11,7 @@ import {
   type ReadResourceResult,
   type ScopeChallengeHandler,
   type ServerContext,
+  type ServerExtension,
 } from '@modelcontextprotocol/server';
 import { isObservable, lastValueFrom } from 'rxjs';
 import type { McpCallKind, McpContext } from '../interfaces/mcp-context.interface.js';
@@ -50,6 +51,7 @@ export class McpServerFactory {
   async create(serving: McpServing): Promise<McpServer> {
     const primitives = await this.select(serving);
     const instructions = await this.instructionsFor(serving);
+    const extensions = await this.extensionsFor(serving);
     const { name, version, title, description, websiteUrl, icons } = this.options;
     const server = new McpServer(
       {
@@ -60,7 +62,10 @@ export class McpServerFactory {
         ...(websiteUrl !== undefined && { websiteUrl }),
         ...(icons !== undefined && { icons }),
       },
-      { ...(instructions !== undefined && { instructions }) },
+      {
+        ...(instructions !== undefined && { instructions }),
+        ...(extensions !== undefined && { extensions }),
+      },
     );
 
     for (const tool of primitives.tools) {
@@ -105,6 +110,19 @@ export class McpServerFactory {
     const resolved = await instructions(serving);
     if (resolved !== undefined && typeof resolved !== 'string') {
       throw new TypeError('McpModule: the `instructions` option returned neither a string nor undefined.');
+    }
+    return resolved;
+  }
+
+  /** The `extensions` option, or what it returns for `serving` when it is a function. */
+  private async extensionsFor(serving: McpServing): Promise<readonly ServerExtension[] | undefined> {
+    const { extensions } = this.options;
+    if (typeof extensions !== 'function') {
+      return extensions;
+    }
+    const resolved = await extensions(serving);
+    if (resolved !== undefined && !Array.isArray(resolved)) {
+      throw new TypeError('McpModule: the `extensions` option returned neither an array nor undefined.');
     }
     return resolved;
   }
