@@ -25,6 +25,7 @@ import {
   McpModule,
   McpRegistry,
   McpStdioServer,
+  Resource,
   Tool,
   type McpModuleOptions,
   type McpPrimitives,
@@ -151,6 +152,53 @@ async function init(module: Type<unknown>) {
 }
 
 const names = (list: readonly { name: string }[]) => list.map((entry) => entry.name).sort();
+
+/** One connection: `McpStdioServer.listen()` on in-process streams, with a raw JSON-RPC client. */
+async function connection(stdio: McpStdioServer) {
+  const stdin = new PassThrough();
+  const stdout = new PassThrough();
+  const listening = stdio.listen({ stdin, stdout });
+  const responses = new Map<number, any>();
+  let buffer = '';
+  stdout.on('data', (chunk) => {
+    buffer += String(chunk);
+    let newline: number;
+    while ((newline = buffer.indexOf('\n')) >= 0) {
+      const message = JSON.parse(buffer.slice(0, newline));
+      buffer = buffer.slice(newline + 1);
+      if (message.id !== undefined) {
+        responses.set(message.id, message);
+      }
+    }
+  });
+  let id = 0;
+  const request = async (method: string, params?: object) => {
+    const current = ++id;
+    stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id: current, method, ...(params && { params }) })}\n`);
+    await vi.waitFor(() => expect(responses.has(current)).toBe(true));
+    return responses.get(current);
+  };
+  await request('initialize', {
+    protocolVersion: '2025-11-25',
+    capabilities: {},
+    clientInfo: { name: 'raw', version: '1.0.0' },
+  });
+  stdin.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' })}\n`);
+  return {
+    tools: async () =>
+      names(
+        ((await request('tools/list')).result?.tools ?? []) as {
+          name: string;
+        }[],
+      ),
+    call: async (name: string) => (await request('tools/call', { name, arguments: {} })).result?.content?.[0]?.text,
+    close: async () => {
+      stdin.end();
+      await listening;
+    },
+  };
+}
+
 const open = { headers: { 'x-key': 'open' } };
 
 describe('McpRegistry.register()', () => {
@@ -510,6 +558,240 @@ describe('McpRegistry.register()', () => {
     });
   });
 
+  describe('replace and unregister()', () => {
+    const tool = (name: string, result: string, extra: object = {}) => ({
+      kind: 'tool' as const,
+      name,
+      host: DataTools,
+      handler: () => result,
+      ...extra,
+    });
+
+    it('replaces a registered primitive in place with { replace: true }, from the next server built on', async () => {
+      const moduleRef = await init(appModule());
+      const registry = moduleRef.get(McpRegistry);
+      const order = registry.tools.map((entry) => entry.name);
+
+      registry.register({
+        kind: 'tool',
+        name: 'sum',
+        host: DataTools,
+        options: { description: 'Product now', inputSchema: z.object({ a: z.number(), b: z.number() }) },
+        handler: ({ a, b }: { a: number; b: number }) => `${a * b}`,
+      }, { replace: true });
+      registry.register({
+        kind: 'prompt',
+        name: 'suggest',
+        host: DataTools,
+        handler: () => 'Suggest anything',
+      }, { replace: true });
+
+      expect(registry.tools.map((entry) => entry.name)).toEqual(order);
+      const client = await connectMcpClient(moduleRef, open);
+      expect((await client.listTools()).tools.find((entry) => entry.name === 'sum')).toMatchObject({
+        description: 'Product now',
+      });
+      expect(text(await client.callTool({ name: 'sum', arguments: { a: 2, b: 3 } }))).toBe('6');
+      expect((await client.getPrompt({ name: 'suggest' })).messages).toMatchObject([
+        { content: { text: 'SUGGEST ANYTHING' } },
+      ]);
+
+      // Replaced again: the entry it took the place of is no longer there to match.
+      registry.register(tool('sum', 'third'), { replace: true });
+      expect(registry.tools.filter((entry) => entry.name === 'sum')).toHaveLength(1);
+      expect(text(await client.callTool({ name: 'sum', arguments: {} }))).toBe('THIRD');
+
+      await client.close();
+      await moduleRef.close();
+    });
+
+    it('adds the primitive when there is nothing to replace, and rejects a duplicate without replace as before', async () => {
+      const registry = (await init(appModule())).get(McpRegistry);
+      registry.register(tool('fresh', 'x'), { replace: true });
+      expect(names(registry.tools)).toContain('fresh');
+      expect(() => registry.register(tool('fresh', 'y'))).toThrow(/there is already a tool named "fresh"/);
+      expect(() => registry.register(tool('fresh', 'y'), { replace: false })).toThrow(/there is already a tool named/);
+    });
+
+    it('does not replace a decorated method', async () => {
+      const moduleRef = await init(appModule());
+      const registry = moduleRef.get(McpRegistry);
+      expect(() => registry.register(tool('ping', 'x'), { replace: true })).toThrow(
+        /DataTools register\("ping"\): the tool "ping" is DataTools\.ping, a decorated method, which register\(\) cannot replace/,
+      );
+      const client = await connectMcpClient(moduleRef, open);
+      expect(text(await client.callTool({ name: 'ping', arguments: {} }))).toBe('PONG');
+      await client.close();
+      await moduleRef.close();
+    });
+
+    it('keeps the old primitive when its replacement is rejected', async () => {
+      const registry = (await init(appModule())).get(McpRegistry);
+      const before = [...registry.resources];
+      registry.register({
+        kind: 'resource',
+        name: 'other',
+        host: DataTools,
+        options: { uri: 'data://other' },
+        handler: () => 'other',
+      });
+
+      expect(() =>
+        registry.register({
+          kind: 'resource',
+          name: 'other',
+          host: DataTools,
+          options: { uri: 'data://terms' },
+          handler: () => 'x',
+        }, { replace: true }),
+      ).toThrow(/the resource "data:\/\/terms" is already served by DataTools register\("terms"\)/);
+      expect(registry.resources).toEqual([...before, expect.objectContaining({ name: 'other', uri: 'data://other' })]);
+      expect(() =>
+        registry.register({ ...tool('sum', 'x'), options: { inputSchema: { parse: () => 1 } as never } }, { replace: true }),
+      ).toThrow(/not a Standard Schema/);
+      expect(registry.tools.find((entry) => entry.name === 'sum')?.inputSchema).toBeDefined();
+    });
+
+    it('removes a registered primitive of each kind, from the next server built on', async () => {
+      const moduleRef = await init(appModule());
+      const registry = moduleRef.get(McpRegistry);
+      const client = await connectMcpClient(moduleRef, open);
+      expect(names((await client.listTools()).tools)).toContain('data_ping');
+
+      expect(registry.unregister('tool', 'data_ping')).toBe(true);
+      expect(registry.unregister('resource', 'terms')).toBe(true);
+      expect(registry.unregister('resource-template', 'note')).toBe(true);
+      expect(registry.unregister('prompt', 'suggest')).toBe(true);
+
+      // Each HTTP request is served by a server built for it.
+      expect(names((await client.listTools()).tools)).toEqual(['over_quota', 'ping', 'sum']);
+      expect(await client.callTool({ name: 'data_ping', arguments: {} }).catch((e: unknown) => e)).toBeInstanceOf(
+        ProtocolError,
+      );
+      expect([registry.resources, registry.resourceTemplates, registry.prompts]).toEqual([[], [], []]);
+      expect(await client.readResource({ uri: 'note://7' }).catch((e: unknown) => e)).toBeInstanceOf(Error);
+      expect(await client.getPrompt({ name: 'suggest', arguments: { topic: 'tea' } }).catch((e: unknown) => e)).toBeInstanceOf(
+        Error,
+      );
+
+      // The name and the URI are free again.
+      registry.register({
+        kind: 'resource',
+        name: 'terms',
+        host: DataTools,
+        options: { uri: 'data://terms' },
+        handler: () => 'new terms',
+      });
+      expect((await client.readResource({ uri: 'data://terms' })).contents).toMatchObject([{ text: 'NEW TERMS' }]);
+
+      await client.close();
+      await moduleRef.close();
+    });
+
+    it('answers false for a name it does not know, or one already removed', async () => {
+      const registry = (await init(appModule())).get(McpRegistry);
+      const before = registry.size;
+      expect(registry.unregister('tool', 'nope')).toBe(false);
+      expect(registry.unregister('prompt', 'sum')).toBe(false);
+      expect(registry.size).toBe(before);
+      expect(registry.unregister('tool', 'sum')).toBe(true);
+      expect(registry.unregister('tool', 'sum')).toBe(false);
+      expect(registry.size).toBe(before - 1);
+    });
+
+    it('does not remove a decorated method, and rejects an unknown kind', async () => {
+      const registry = (await init(appModule())).get(McpRegistry);
+      expect(() => registry.unregister('tool', 'ping')).toThrow(
+        /unregister\("ping"\): the tool "ping" is DataTools\.ping, a decorated method\. Only primitives added with register\(\) can be removed/,
+      );
+      expect(names(registry.tools)).toContain('ping');
+      expect(() => registry.unregister('tools' as never, 'sum')).toThrow(
+        /`kind` must be "tool", "resource", "resource-template" or "prompt"\. Got "tools"/,
+      );
+      expect(() => registry.unregister('tool', undefined as never)).toThrow(TypeError);
+    });
+
+    it('removes a registered resource that shares its name with a decorated one, and keeps the decorated one', async () => {
+      @Injectable()
+      class Docs {
+        @Resource({ uri: 'dec://docs' })
+        docs() {
+          return 'decorated';
+        }
+      }
+      @Module({ imports: [McpModule.forRoot({ name: 'docs', version: '1.0.0' })], providers: [Docs] })
+      class DocsModule {}
+      const registry = (await init(DocsModule)).get(McpRegistry);
+      registry.register({ kind: 'resource', name: 'docs', host: Docs, options: { uri: 'reg://docs' }, handler: () => 'x' });
+
+      expect(registry.unregister('resource', 'docs')).toBe(true);
+      expect(registry.resources).toEqual([expect.objectContaining({ name: 'docs', uri: 'dec://docs' })]);
+      expect(registry.unregister('resource', 'docs')).toBe(false);
+    });
+
+    it('takes effect on the next stdio connection, not the open one', async () => {
+      @Injectable()
+      class OpenTools implements OnModuleInit {
+        constructor(private readonly registry: McpRegistry) {}
+
+        onModuleInit() {
+          this.registry.register({ kind: 'tool', name: 'old', host: OpenTools, handler: () => 'old' });
+          this.registry.register({ kind: 'tool', name: 'answer', host: OpenTools, handler: () => 'first' });
+        }
+      }
+      @Module({
+        imports: [McpModule.forRoot({ name: 'open', version: '1.0.0' })],
+        providers: [OpenTools],
+      })
+      class OpenModule {}
+      const moduleRef = await init(OpenModule);
+      const registry = moduleRef.get(McpRegistry);
+      const stdio = moduleRef.get(McpStdioServer);
+
+      const first = await connection(stdio);
+      expect(await first.tools()).toEqual(['answer', 'old']);
+      registry.unregister('tool', 'old');
+      registry.register({ kind: 'tool', name: 'answer', host: OpenTools, handler: () => 'second' }, { replace: true });
+      // The server of the open connection was built before.
+      expect(await first.tools()).toEqual(['answer', 'old']);
+      expect(await first.call('old')).toBe('old');
+      expect(await first.call('answer')).toBe('first');
+      await first.close();
+
+      const second = await connection(stdio);
+      expect(await second.tools()).toEqual(['answer']);
+      expect(await second.call('answer')).toBe('second');
+      await second.close();
+      await moduleRef.close();
+    });
+
+    it('applies to the registrations made before the module is initialized, in order', async () => {
+      @Injectable()
+      class EarlyTools {
+        constructor(registry: McpRegistry) {
+          const host = EarlyTools;
+          registry.register({ kind: 'tool', name: 'gone', host, handler: () => 'x' });
+          registry.register({ kind: 'tool', name: 'twice', host, handler: () => 'first' });
+          registry.register({ kind: 'tool', name: 'twice', host, handler: () => 'second' }, { replace: true });
+          expect(registry.unregister('tool', 'gone')).toBe(true);
+          expect(registry.unregister('tool', 'never')).toBe(false);
+        }
+      }
+      @Module({
+        imports: [McpModule.forRoot({ name: 'early', version: '1.0.0' })],
+        providers: [EarlyTools],
+      })
+      class EarlyModule {}
+
+      const moduleRef = await init(EarlyModule);
+      const client = await connectMcpClient(moduleRef);
+      expect(names((await client.listTools()).tools)).toEqual(['twice']);
+      expect(text(await client.callTool({ name: 'twice' }))).toBe('second');
+      await client.close();
+      await moduleRef.close();
+    });
+  });
+
   describe('an entry registered after boot', () => {
     @Injectable()
     class LateHost {}
@@ -550,59 +832,14 @@ describe('McpRegistry.register()', () => {
       const moduleRef = await init(LateModule);
       const stdio = moduleRef.get(McpStdioServer);
 
-      /** One connection: `McpStdioServer.listen()` on in-process streams, with a raw JSON-RPC client. */
-      async function connection() {
-        const stdin = new PassThrough();
-        const stdout = new PassThrough();
-        const listening = stdio.listen({ stdin, stdout });
-        const responses = new Map<number, any>();
-        let buffer = '';
-        stdout.on('data', (chunk) => {
-          buffer += String(chunk);
-          let newline: number;
-          while ((newline = buffer.indexOf('\n')) >= 0) {
-            const message = JSON.parse(buffer.slice(0, newline));
-            buffer = buffer.slice(newline + 1);
-            if (message.id !== undefined) {
-              responses.set(message.id, message);
-            }
-          }
-        });
-        let id = 0;
-        const request = async (method: string, params?: object) => {
-          const current = ++id;
-          stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id: current, method, ...(params && { params }) })}\n`);
-          await vi.waitFor(() => expect(responses.has(current)).toBe(true));
-          return responses.get(current);
-        };
-        await request('initialize', {
-          protocolVersion: '2025-11-25',
-          capabilities: {},
-          clientInfo: { name: 'raw', version: '1.0.0' },
-        });
-        stdin.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' })}\n`);
-        return {
-          tools: async () =>
-            names(
-              ((await request('tools/list')).result?.tools ?? []) as {
-                name: string;
-              }[],
-            ),
-          close: async () => {
-            stdin.end();
-            await listening;
-          },
-        };
-      }
-
-      const first = await connection();
+      const first = await connection(stdio);
       expect(await first.tools()).toEqual([]);
       late(moduleRef.get(McpRegistry));
       // The server of the open connection was built before.
       expect(await first.tools()).toEqual([]);
       await first.close();
 
-      const second = await connection();
+      const second = await connection(stdio);
       expect(await second.tools()).toEqual(['late']);
       await second.close();
       await moduleRef.close();

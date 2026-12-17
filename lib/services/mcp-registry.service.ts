@@ -67,8 +67,8 @@ export type McpRegistration = { host: Type<unknown>; handler: (input: any, conte
 
 /**
  * The application's tools, resources and prompts: those found at startup on the providers of the application (or of
- * the `include` modules), and those added with `register()`, each wrapped by Nest's enhancers. The servers built per
- * request or per connection register these.
+ * the `include` modules), and those added with `register()` (which `unregister()` takes back), each wrapped by Nest's
+ * enhancers. The servers built per request or per connection register these.
  */
 @Injectable()
 export class McpRegistry implements OnModuleInit {
@@ -80,7 +80,9 @@ export class McpRegistry implements OnModuleInit {
   private readonly paramsFactory = new McpParamsFactory();
   private scanned = false;
   /** Registrations made before the scan: until then, a host and its enhancers may not be built yet. */
-  private readonly pending: (() => void)[] = [];
+  private readonly pending: { kind: McpRegistration['kind']; name: string; add: () => void }[] = [];
+  /** The entries added with `register()`: the only ones `replace` and `unregister()` may take away. */
+  private readonly registered = new Set<Entry<unknown>>();
 
   constructor(
     private readonly discovery: DiscoveryService,
@@ -105,16 +107,19 @@ export class McpRegistry implements OnModuleInit {
    * exception filters of the `host` provider's class and the global ones. The `host` must be a singleton provider.
    * Called before the application's modules are initialized (from a constructor, say), the rest of the checks and the
    * registration wait until the module looks for its primitives, once every provider and enhancer is built.
+   *
+   * A name already taken is rejected, unless `{ replace: true }` is given and the primitive of that kind and name was
+   * added with `register()` too: the new one then takes its place (and its position in the lists; for resources, the
+   * place of every one registered under that name), from the next server built on; servers already built keep serving
+   * the old one. With nothing to replace, it is added. A decorated method cannot be replaced.
    */
-  register(registration: McpRegistration): void {
+  register(registration: McpRegistration, { replace = false }: { replace?: boolean } = {}): void {
     const { host, kind, name, handler } = registration;
     const where = `${host?.name ?? 'register()'} register(${JSON.stringify(name)})`;
     if (typeof host !== 'function' || typeof name !== 'string' || typeof handler !== 'function') {
       throw new TypeError(`${where}: a registration needs a \`host\` provider class, a \`name\` and a \`handler\` function.`);
     }
-    if (!KINDS.includes(kind)) {
-      throw new TypeError(`${where}: \`kind\` must be "tool", "resource", "resource-template" or "prompt". Got ${JSON.stringify(kind)}.`);
-    }
+    assertKind(kind, where);
     const wrapper = this.discovery.getProviders().find((provider) => provider.metatype === host && !provider.isAlias);
     if (!wrapper?.instance || typeof wrapper.instance !== 'object') {
       throw new Error(`${where}: ${host.name} is not a provider of the application.`);
@@ -129,13 +134,39 @@ export class McpRegistry implements OnModuleInit {
         this.assertScopesAreEnforced([{ where, options: metadata.options }]);
       }
       // Read when adding: Nest replaces the placeholder of a provider it hasn't built yet.
-      this.add(metadata, name, where, this.wrap(wrapper.instance, handler as never, `mcp:${kind}:${name}`));
+      const wrapped = this.wrap(wrapper.instance, handler as never, `mcp:${kind}:${name}`);
+      if (replace) {
+        this.replace(metadata, name, where, wrapped);
+      } else {
+        this.registered.add(this.add(metadata, name, where, wrapped));
+      }
     };
     if (this.scanned) {
       add();
     } else {
-      this.pending.push(add);
+      this.pending.push({ kind, name, add });
     }
+  }
+
+  /**
+   * Removes the primitive of this kind and name added with `register()` (for resources, which may share a name, every
+   * one of them), from the next server built on: the next HTTP request, the next stdio connection. Servers already
+   * built keep serving it. Returns `false` when there is none. A decorated method cannot be removed: leave it out with
+   * the `filter` option instead. Called before the application's modules are initialized, it takes back the
+   * registrations made before it.
+   */
+  unregister(kind: McpRegistration['kind'], name: string): boolean {
+    const where = `unregister(${JSON.stringify(name)})`;
+    if (typeof name !== 'string') {
+      throw new TypeError(`${where}: give the \`kind\` and the \`name\` of a primitive added with register().`);
+    }
+    assertKind(kind, where);
+    if (!this.scanned) {
+      return this.removePending(kind, name);
+    }
+    const removable = this.findRemovable(kind, name, where);
+    this.removeRegistered(kind, removable);
+    return removable.length > 0;
   }
 
   /** Finds the primitives, once. */
@@ -144,7 +175,7 @@ export class McpRegistry implements OnModuleInit {
       return;
     }
 
-    for (const add of this.pending.splice(0)) {
+    for (const { add } of this.pending.splice(0)) {
       add();
     }
 
@@ -201,7 +232,112 @@ export class McpRegistry implements OnModuleInit {
     ) as McpHandler;
   }
 
-  private add(metadata: McpPrimitiveMetadata, methodName: string, where: string, handler: McpHandler) {
+  private entriesOf(kind: McpRegistration['kind']): Entry<unknown>[] {
+    switch (kind) {
+      case 'tool':
+        return this.tools;
+      case 'resource':
+        return this.resources;
+      case 'resource-template':
+        return this.resourceTemplates;
+      case 'prompt':
+        return this.prompts;
+    }
+  }
+
+  /** Takes back the registrations of this kind and name that wait for the scan. Returns `false` when there is none. */
+  private removePending(kind: McpRegistration['kind'], name: string): boolean {
+    const before = this.pending.length;
+    const kept = this.pending.filter((pending) => pending.kind !== kind || pending.name !== name);
+    this.pending.splice(0, before, ...kept);
+    return kept.length < before;
+  }
+
+  /**
+   * The entries `unregister()` may remove, after checking that none of that name is a decorated method (resources may
+   * share a name, so a decorated resource is left alone instead).
+   */
+  private findRemovable(kind: McpRegistration['kind'], name: string, where: string): Entry<unknown>[] {
+    const named = this.entriesOf(kind).filter((entry) => entry.name === name);
+    // Resources may share a name: a decorated one of the same name stays.
+    if (kind !== 'resource') {
+      const decorated = named.find((entry) => !this.registered.has(entry));
+      if (decorated) {
+        throw new Error(
+          `${where}: the ${kind.replace('-', ' ')} "${name}" is ${decorated.where}, a decorated method. Only primitives added ` +
+            'with register() can be removed; leave it out with the `filter` option instead.',
+        );
+      }
+    }
+    return named.filter((entry) => this.registered.has(entry));
+  }
+
+  /** Takes these registered entries out of the list of their kind. */
+  private removeRegistered(kind: McpRegistration['kind'], toRemove: Entry<unknown>[]) {
+    const entries = this.entriesOf(kind);
+    for (const entry of toRemove) {
+      entries.splice(entries.indexOf(entry), 1);
+      this.registered.delete(entry);
+    }
+  }
+
+  /**
+   * Adds a registered entry in place of those of the same kind and name added with `register()`, checked against the
+   * others: if the new one is rejected, the old ones stay.
+   */
+  private replace(metadata: McpPrimitiveMetadata, name: string, where: string, handler: McpHandler) {
+    this.assertReplaceable(metadata.kind, name, where);
+    const old = this.entriesOf(metadata.kind).filter((entry) => entry.name === name && this.registered.has(entry));
+    const added = this.addInPlaceOf(old, metadata, name, where, handler);
+    for (const entry of old) {
+      this.registered.delete(entry);
+    }
+    this.registered.add(added);
+  }
+
+  /** Rejects replacing a decorated method. Resources may share a name: theirs is no conflict. */
+  private assertReplaceable(kind: McpRegistration['kind'], name: string, where: string) {
+    if (kind === 'resource') {
+      return;
+    }
+    const decorated = this.entriesOf(kind).find((entry) => entry.name === name && !this.registered.has(entry));
+    if (decorated) {
+      throw new Error(
+        `${where}: the ${kind.replace('-', ' ')} "${name}" is ${decorated.where}, a decorated method, which ` +
+          'register() cannot replace. Give one of them another { name }.',
+      );
+    }
+  }
+
+  /**
+   * Adds the entry without the `old` ones, at the place of the first of them rather than last. If the new entry is
+   * rejected, the list is left as it was.
+   */
+  private addInPlaceOf(
+    old: Entry<unknown>[],
+    metadata: McpPrimitiveMetadata,
+    name: string,
+    where: string,
+    handler: McpHandler,
+  ): Entry<unknown> {
+    const entries = this.entriesOf(metadata.kind);
+    const before = [...entries];
+    const index = old.length > 0 ? entries.indexOf(old[0]!) : -1;
+    entries.splice(0, entries.length, ...before.filter((entry) => !old.includes(entry)));
+    let added: Entry<unknown>;
+    try {
+      added = this.add(metadata, name, where, handler);
+    } catch (error) {
+      entries.splice(0, entries.length, ...before);
+      throw error;
+    }
+    if (index >= 0) {
+      entries.splice(index, 0, entries.pop()!);
+    }
+    return added;
+  }
+
+  private add(metadata: McpPrimitiveMetadata, methodName: string, where: string, handler: McpHandler): Entry<unknown> {
     assertScopes(metadata.options.scopes, where);
     switch (metadata.kind) {
       case 'tool': {
@@ -209,15 +345,16 @@ export class McpRegistry implements OnModuleInit {
         const name = options.name ?? methodName;
         assertToolName(name, where);
         this.assertUnique(this.tools, name, where, 'tool');
-        this.tools.push({
+        const entry: McpToolEntry = {
           name,
           options,
           handler,
           where,
           inputSchema: options.inputSchema && prepareSchema(options.inputSchema, `${where} inputSchema`, 'input'),
           outputSchema: options.outputSchema && prepareSchema(options.outputSchema, `${where} outputSchema`, 'output'),
-        });
-        return;
+        };
+        this.tools.push(entry);
+        return entry;
       }
       case 'resource': {
         const { options } = metadata;
@@ -228,8 +365,9 @@ export class McpRegistry implements OnModuleInit {
         if (existing) {
           throw new Error(`${where}: the resource "${uri}" is already served by ${existing.where}.`);
         }
-        this.resources.push({ name, options, handler, where, uri });
-        return;
+        const entry: McpResourceEntry = { name, options, handler, where, uri };
+        this.resources.push(entry);
+        return entry;
       }
       case 'resource-template': {
         const { options } = metadata;
@@ -240,22 +378,24 @@ export class McpRegistry implements OnModuleInit {
         if (existing) {
           throw new Error(`${where}: the URI template "${options.uriTemplate}" is already served by ${existing.where}.`);
         }
-        this.resourceTemplates.push({ name, options, handler, where, uriTemplate: options.uriTemplate });
-        return;
+        const entry: McpResourceTemplateEntry = { name, options, handler, where, uriTemplate: options.uriTemplate };
+        this.resourceTemplates.push(entry);
+        return entry;
       }
       case 'prompt': {
         const { options } = metadata;
         const name = options.name ?? methodName;
         assertName(name, where, 'prompt');
         this.assertUnique(this.prompts, name, where, 'prompt');
-        this.prompts.push({
+        const entry: McpPromptEntry = {
           name,
           options,
           handler,
           where,
           argsSchema: options.argsSchema && prepareSchema(options.argsSchema, `${where} argsSchema`, 'input'),
-        });
-        return;
+        };
+        this.prompts.push(entry);
+        return entry;
       }
     }
   }
@@ -289,6 +429,12 @@ export class McpRegistry implements OnModuleInit {
           "McpModule `auth` option, or set `path: false` if the application serves stdio only.",
       );
     }
+  }
+}
+
+function assertKind(kind: McpRegistration['kind'], where: string) {
+  if (!KINDS.includes(kind)) {
+    throw new TypeError(`${where}: \`kind\` must be "tool", "resource", "resource-template" or "prompt". Got ${JSON.stringify(kind)}.`);
   }
 }
 
